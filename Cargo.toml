@@ -1,0 +1,74 @@
+[package]
+name = "learningharness"
+version = "0.1.10"
+edition = "2021"
+description = "Learning Harness — a lightweight LLM-powered learning app (Obsidian-like notes + chat)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+gpui = "0.3.0"
+# x11 + wayland must be requested explicitly; without them the Linux app starts headless (no window).
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "6"
+anyhow = "1"
+thiserror = "2"
+indexmap = { version = "2", features = ["serde"] }
+
+base64 = "0.22"
+
+# PDF text extraction (reading PDFs found on the web and attached by the learner)
+pdf-extract = "0.12"
+
+# OpenAI-compatible HTTP client
+reqwest = { version = "0.12", default-features = false, features = [
+    "json", "stream", "rustls-tls", "socks", "gzip", "blocking",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "signal"] }
+futures = "0.3"
+
+# markdown + math
+pulldown-cmark = "0.13"
+mitex = "0.2"
+# Prebuilt LaTeX command specification for mitex (the parser otherwise treats
+# every command as a bare name). Ships a binary artifact; no typst CLI needed.
+mitex-spec-gen = "0.2"
+typst = "0.15"
+typst-svg = "0.15"
+typst-layout = "0.15"
+typst-pdf = "0.15"
+typst-assets = { version = "0.15", features = ["fonts"] }
+comemo = "0.5"
+
+# dictation
+cpal = "0.18"
+tinyasr = "0.1.0"
+flate2 = "1"
+
+
+# misc
+chrono = { version = "0.4", features = ["serde"] }
+unicode-segmentation = "1"
+smallvec = "1"
+log = "0.4"
+env_logger = "0.11"
+rand = "0.8"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }
+
+[profile.dev]
+# keep the sandbox disk footprint manageable; the GUI is verified in debug builds
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
