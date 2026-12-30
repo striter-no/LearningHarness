@@ -435,6 +435,26 @@ impl Engine {
         Some(QuestionArgs::parse(&card.call.arguments, self.probe_target_names()))
     }
 
+    /// True when the learner has answered a question (the tool result is recorded)
+    /// but the model has not replied to that answer yet — e.g. the request failed or
+    /// the app was closed in between. Such a session is stuck until the turn is retried.
+    pub fn awaiting_model_after_answer(&self) -> bool {
+        if self.state.pending.is_some() {
+            return false;
+        }
+        let mut waiting = false;
+        for record in &self.records {
+            match &record.event {
+                Event::Assistant { .. } => waiting = false,
+                Event::Tool { name, result, .. } if name == TOOL_ASK_QUESTION => {
+                    waiting = result.get("error").is_none();
+                }
+                _ => {}
+            }
+        }
+        waiting
+    }
+
     // -- model loop -----------------------------------------------------------
 
     /// Ensure every tool call has a result before the model is called again (crash recovery).
@@ -1068,6 +1088,25 @@ mod tests {
         // last message is the assistant reply (providers reject that with HTTP 400).
         assert_eq!(engine.prepare_run().unwrap(), Next::Idle);
         assert_eq!(engine.state.api.len(), before);
+    }
+
+    #[test]
+    fn awaiting_model_after_answer_detects_dangling_answer() {
+        let now = chrono::Utc::now();
+        let engine_with = |records: Vec<store::Record>| {
+            let state = store::derive(&records);
+            Engine { dir: std::env::temp_dir(), records, state, cfg: Config::default(), nudges: 0, phase_before_exam: Phase::Teach, deferred: Vec::new(), pending_turn: None }
+        };
+        let mut records = vec![
+            store::Record { at: now, event: Event::Header { title: "Тема".into(), created: now } },
+            store::Record { at: now, event: Event::Phase { phase: Phase::Teach } },
+            store::Record { at: now, event: Event::Assistant { text: String::new(), tool_calls: vec![ToolCall { id: "q1".into(), name: TOOL_ASK_QUESTION.into(), arguments: json!({"question": "Q?", "kind": "free_text", "purpose": "check"}) }] } },
+        ];
+        assert!(!engine_with(records.clone()).awaiting_model_after_answer(), "question is still pending");
+        records.push(store::Record { at: now, event: Event::Tool { call_id: "q1".into(), name: TOOL_ASK_QUESTION.into(), result: json!({"answer": "x", "reasoning": "x", "dont_know": false}) } });
+        assert!(engine_with(records.clone()).awaiting_model_after_answer(), "answer recorded but the model has not replied");
+        records.push(store::Record { at: now, event: Event::Assistant { text: "Спасибо!".into(), tool_calls: vec![] } });
+        assert!(!engine_with(records).awaiting_model_after_answer(), "the model replied");
     }
 
     #[test]

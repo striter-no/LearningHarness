@@ -100,6 +100,8 @@ fn en(ru: &str) -> Option<&'static str> {
         "Как вы к этому пришли? Рассуждения…" => "How did you arrive at it? Reasoning…",
         "Модель не настроена: добавьте провайдера в настройках." => "No model configured: add a provider in Settings.",
         "Ошибка запроса к модели: {}" => "Model request failed: {}",
+        "Ошибка запроса. Повторная попытка {}/{}…" => "Request failed. Retrying {}/{}…",
+        "Попробовать снова" => "Try again",
         "Задача отменена: {}" => "Task cancelled: {}",
         "Вопрос некорректен: {}" => "Invalid question: {}",
         "выбор направления (исследовательский чат)" => "choosing a direction (research chat)",

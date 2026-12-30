@@ -29,6 +29,10 @@ pub enum SessionEvent {
     Toast(String),
 }
 
+/// How many times a failed model request is retried automatically before
+/// offering the manual "Try again" button.
+const MAX_AUTO_RETRIES: u32 = 5;
+
 /// Cancels the tokio task if the GPUI task that awaits it is dropped.
 struct AbortOnDrop(Option<tokio::task::AbortHandle>);
 impl Drop for AbortOnDrop {
@@ -56,6 +60,12 @@ pub struct SessionView {
     narrow: bool,
     streaming: String,
     busy: bool,
+    /// Automatic retries after a model request error were exhausted; show the manual retry button.
+    retry_failed: bool,
+    /// Error of the failed model request, shown above the retry button.
+    retry_error: Option<String>,
+    /// Current automatic retry attempt (1..=MAX_AUTO_RETRIES), 0 when not retrying.
+    retry_attempt: u32,
     show_plan: bool,
     task: Option<Task<()>>,
     math: Arc<MathCache>,
@@ -265,6 +275,9 @@ impl SessionView {
             narrow: false,
             streaming: String::new(),
             busy: false,
+            retry_failed: false,
+            retry_error: None,
+            retry_attempt: 0,
             show_plan: false,
             task: None,
             math,
@@ -481,6 +494,9 @@ impl SessionView {
         match self.engine.prepare_run() {
             Ok(Next::Continue) => {}
             Ok(_) => {
+                self.retry_failed = false;
+                self.retry_error = None;
+                self.retry_attempt = 0;
                 cx.notify();
                 return;
             }
@@ -490,6 +506,9 @@ impl SessionView {
             }
         }
         self.busy = true;
+        self.retry_failed = false;
+        self.retry_error = None;
+        self.retry_attempt = 0;
         self.streaming.clear();
         self.activity = Activity::Thinking;
         self.follow = true;
@@ -497,44 +516,65 @@ impl SessionView {
         let task = cx.spawn(async move |this, cx| {
             let mut steps = 0u32;
             loop {
-                let Ok((messages, tools)) = this.update(cx, |v, _| v.engine.build_request()) else { return };
-                let (mut tx, mut rx) = futures::channel::mpsc::channel::<String>(16);
-                let request = client.clone();
-                let handle = tokio_runtime().spawn(async move {
-                    let result = request.chat_stream(&messages, &tools, move |delta| {
-                        let _ = tx.try_send(delta);
-                    }).await;
-                    result
-                });
-                let _guard = AbortOnDrop(Some(handle.abort_handle()));
-                while let Some(delta) = rx.next().await {
-                    let Ok(_) = this.update(cx, |v, cx| {
-                        v.streaming.push_str(&delta);
-                        v.follow = true;
-                        cx.notify();
-                    }) else { return };
-                }
-                let response = match handle.await {
-                    Ok(Ok(response)) => response,
-                    Ok(Err(e)) => {
-                        this.update(cx, |v, cx| {
-                            v.busy = false;
-                            v.streaming.clear();
-                            v.report_error(trf("Ошибка запроса к модели: {}", &[&e]), cx);
-                        }).ok();
-                        return;
+                // Retry a failed request automatically a few times before asking the learner.
+                let mut retries = 0u32;
+                let response = loop {
+                    let Ok((messages, tools)) = this.update(cx, |v, _| v.engine.build_request()) else { return };
+                    let (mut tx, mut rx) = futures::channel::mpsc::channel::<String>(16);
+                    let request = client.clone();
+                    let handle = tokio_runtime().spawn(async move {
+                        let result = request.chat_stream(&messages, &tools, move |delta| {
+                            let _ = tx.try_send(delta);
+                        }).await;
+                        result
+                    });
+                    let _guard = AbortOnDrop(Some(handle.abort_handle()));
+                    while let Some(delta) = rx.next().await {
+                        let Ok(_) = this.update(cx, |v, cx| {
+                            v.streaming.push_str(&delta);
+                            v.follow = true;
+                            cx.notify();
+                        }) else { return };
                     }
-                    Err(e) => {
-                        this.update(cx, |v, cx| {
-                            v.busy = false;
-                            v.streaming.clear();
-                            v.report_error(trf("Задача отменена: {}", &[&e]), cx);
-                        }).ok();
-                        return;
+                    match handle.await {
+                        Ok(Ok(response)) => break response,
+                        Ok(Err(e)) => {
+                            if retries < MAX_AUTO_RETRIES {
+                                retries += 1;
+                                let Ok(_) = this.update(cx, |v, cx| {
+                                    v.streaming.clear();
+                                    v.retry_attempt = retries;
+                                    v.activity = Activity::Thinking;
+                                    cx.notify();
+                                }) else { return };
+                                let delay = std::time::Duration::from_millis(1_000 * retries as u64);
+                                cx.background_executor().timer(delay).await;
+                                continue;
+                            }
+                            this.update(cx, |v, cx| {
+                                v.busy = false;
+                                v.streaming.clear();
+                                v.retry_attempt = 0;
+                                v.retry_failed = true;
+                                v.retry_error = Some(trf("Ошибка запроса к модели: {}", &[&e]));
+                                cx.notify();
+                            }).ok();
+                            return;
+                        }
+                        Err(e) => {
+                            this.update(cx, |v, cx| {
+                                v.busy = false;
+                                v.streaming.clear();
+                                v.retry_attempt = 0;
+                                v.report_error(trf("Задача отменена: {}", &[&e]), cx);
+                            }).ok();
+                            return;
+                        }
                     }
                 };
                 let Ok(applied) = this.update(cx, |v, cx| {
                     v.streaming.clear();
+                    v.retry_attempt = 0;
                     let applied = v.engine.apply_response(response.clone()).unwrap_or_else(|e| crate::agent::Applied { next: Next::Idle, error: Some(e), pending_calls: Vec::new() });
                     if let Some(err) = &applied.error {
                         log::warn!("tool: {err}");
@@ -600,10 +640,23 @@ impl SessionView {
             }
             this.update(cx, |v, cx| {
                 v.busy = false;
+                v.retry_attempt = 0;
                 cx.notify();
             }).ok();
         });
         self.task = Some(task);
+    }
+
+    /// Retry the model request after a failure or when a reopened session ended with
+    /// an answered question but no model reply.
+    fn retry_request(&mut self, cx: &mut Context<Self>) {
+        self.run(cx);
+    }
+
+    fn show_retry(&self) -> bool {
+        !self.busy
+            && self.engine.state.pending.is_none()
+            && (self.retry_failed || self.engine.awaiting_model_after_answer())
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -611,6 +664,7 @@ impl SessionView {
             drop(task);
         }
         self.busy = false;
+        self.retry_attempt = 0;
         self.streaming.clear();
         cx.notify();
     }
@@ -1907,7 +1961,38 @@ impl Render for SessionView {
                                                 d.child(div().my(spx(8.)).flex().flex_col().children(render(&self.streaming.clone(), &theme, &self.math, cx)).child(div().text_color(theme.ink_faint).child("▌")))
                                             })
                                             .when(self.busy && !streaming, |d| {
-                                                d.child(div().my(spx(8.)).child(activity_status(&self.activity.label(), &theme)))
+                                                let label = if self.retry_attempt > 0 {
+                                                    trf("Ошибка запроса. Повторная попытка {}/{}…", &[&self.retry_attempt, &MAX_AUTO_RETRIES])
+                                                } else {
+                                                    self.activity.label()
+                                                };
+                                                d.child(div().my(spx(8.)).child(activity_status(&label, &theme)))
+                                            })
+                                            .when(self.show_retry(), |d| {
+                                                let error = self.retry_error.clone();
+                                                d.child(
+                                                    div()
+                                                        .mt_4()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .when(error.is_some(), |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .max_w(spx(560.))
+                                                                    .text_center()
+                                                                    .text_size(tpx(12.5))
+                                                                    .text_color(theme.bad)
+                                                                    .child(error.unwrap_or_default()),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            button("retry-request", &theme, ButtonKind::Primary)
+                                                                .on_click(cx.listener(|this, _, _, cx| this.retry_request(cx)))
+                                                                .child(tr("Попробовать снова")),
+                                                        ),
+                                                )
                                             })
                                             .when(
                                                 self.engine.state.phase == Phase::Practice && self.engine.state.pending.is_none() && !self.busy,
