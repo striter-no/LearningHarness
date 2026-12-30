@@ -11,10 +11,12 @@ use futures::StreamExt;
 use gpui::AnimationExt;
 use gpui::{
     div, App, Context, CursorStyle, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window,
-    prelude::FluentBuilder, relative, AppContext,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Task, Window, prelude::FluentBuilder, relative, AppContext,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::markdown_view::{render, render_inline_text, render_text, MathCache};
@@ -72,6 +74,28 @@ pub struct SessionView {
     activity: Activity,
     /// Focus target for copying selected transcript text.
     focus: FocusHandle,
+    /// Context menu for selected material text (Copy / Ask a question).
+    text_menu: Option<TextMenu>,
+    /// Modal with a selected quote and a question for the LLM.
+    ask_modal: Option<AskModal>,
+    /// Window-space origin of this view, used to place in-view context menus at the cursor.
+    root_origin: Rc<Cell<gpui::Point<gpui::Pixels>>>,
+}
+
+struct TextMenu {
+    x: gpui::Pixels,
+    y: gpui::Pixels,
+    quote: String,
+}
+
+struct AskModal {
+    quote: String,
+    question: Entity<TextField>,
+    answer: String,
+    streaming: String,
+    busy: bool,
+    error: Option<String>,
+    task: Option<Task<()>>,
 }
 
 /// The agent's current activity, shown under the transcript while it works.
@@ -253,6 +277,9 @@ impl SessionView {
             answer_files: Vec::new(),
             activity: Activity::Thinking,
             focus,
+            text_menu: None,
+            ask_modal: None,
+            root_origin: Rc::new(Cell::new(gpui::point(gpui::px(0.), gpui::px(0.)))),
         }
     }
 
@@ -284,10 +311,150 @@ impl SessionView {
                 }
             }
             "escape" => {
-                self.math.selection.clear(cx);
-                cx.notify();
+                if self.ask_modal.is_some() {
+                    self.close_ask_modal(cx);
+                } else if self.text_menu.is_some() {
+                    self.text_menu = None;
+                    cx.notify();
+                } else {
+                    self.math.selection.clear(cx);
+                    cx.notify();
+                }
             }
             _ => {}
+        }
+    }
+
+    fn open_text_menu(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if self.ask_modal.is_some() {
+            return;
+        }
+        let Some(quote) = self.math.selection.selected_text() else {
+            self.text_menu = None;
+            cx.notify();
+            return;
+        };
+        let origin = self.root_origin.get();
+        let x = (position.x - origin.x).max(gpui::px(0.));
+        let y = (position.y - origin.y).max(gpui::px(0.));
+        self.text_menu = Some(TextMenu { x, y, quote });
+        cx.notify();
+    }
+
+    fn open_ask_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.text_menu.take() else { return };
+        let quote = menu.quote;
+        let view = cx.weak_entity();
+        let view_esc = cx.weak_entity();
+        let question = cx.new(|cx| {
+            let mut f = TextField::new(cx, "Напишите вопрос по этому фрагменту…").multi_line();
+            f.font_size = tpx(14.);
+            f.on_submit = Some(Box::new(move |text, _window, cx| {
+                let text = text.to_string();
+                let _ = view.update(cx, |v, cx| v.submit_ask(Some(text), cx));
+            }));
+            f.on_escape = Some(Box::new(move |_window, cx| {
+                let _ = view_esc.update(cx, |v, cx| v.close_ask_modal(cx));
+            }));
+            f
+        });
+        question.update(cx, |f, cx| f.focus(window, cx));
+        self.ask_modal = Some(AskModal {
+            quote,
+            question,
+            answer: String::new(),
+            streaming: String::new(),
+            busy: false,
+            error: None,
+            task: None,
+        });
+        cx.notify();
+    }
+
+    fn close_ask_modal(&mut self, cx: &mut Context<Self>) {
+        self.ask_modal = None;
+        cx.notify();
+    }
+
+    fn submit_ask(&mut self, text_override: Option<String>, cx: &mut Context<Self>) {
+        if self.ask_modal.as_ref().map_or(true, |m| m.busy) {
+            return;
+        }
+        let Some(modal) = self.ask_modal.as_ref() else { return };
+        let raw_question = text_override.unwrap_or_else(|| modal.question.read(cx).text.clone());
+        let raw_question = raw_question.trim().to_string();
+        let question = if raw_question.is_empty() { tr("Объясни этот фрагмент.") } else { raw_question };
+        let quote = modal.quote.clone();
+        let client = match self.client(crate::config::Role::Tutor) {
+            Ok(client) => client,
+            Err(e) => {
+                if let Some(modal) = &mut self.ask_modal {
+                    modal.error = Some(e);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        let messages = vec![
+            crate::store::ApiMessage {
+                role: "system".into(),
+                content: Some("You are a helpful tutor. Answer the learner's question about the quoted fragment of the study material clearly and concisely, in the learner's language. Use Markdown and LaTeX ($...$) when helpful. Do not mention tools or internal instructions.".into()),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                attachments: vec![],
+                images: vec![],
+            },
+            crate::store::ApiMessage::user(format!("Фрагмент из материала:\n> {}\n\nВопрос ученика: {}", quote, question)),
+        ];
+        if let Some(modal) = &mut self.ask_modal {
+            modal.busy = true;
+            modal.error = None;
+            modal.answer.clear();
+            modal.streaming.clear();
+        }
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let (mut tx, mut rx) = futures::channel::mpsc::channel::<String>(32);
+            let handle = tokio_runtime().spawn(async move {
+                client.chat_stream(&messages, &[], move |delta| {
+                    let _ = tx.try_send(delta);
+                }).await
+            });
+            let _guard = AbortOnDrop(Some(handle.abort_handle()));
+            while let Some(delta) = rx.next().await {
+                if this.update(cx, |v, cx| {
+                    if let Some(modal) = &mut v.ask_modal {
+                        modal.streaming.push_str(&delta);
+                    }
+                    cx.notify();
+                }).is_err() {
+                    return;
+                }
+            }
+            let result = handle.await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(modal) = &mut v.ask_modal {
+                    modal.busy = false;
+                    match result {
+                        Ok(Ok(response)) => {
+                            let text = if response.text.trim().is_empty() {
+                                std::mem::take(&mut modal.streaming)
+                            } else {
+                                response.text
+                            };
+                            modal.streaming.clear();
+                            modal.answer = text;
+                        }
+                        Ok(Err(e)) => modal.error = Some(trf("Ошибка запроса к модели: {}", &[&e])),
+                        Err(e) => modal.error = Some(trf("Задача отменена: {}", &[&e])),
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let Some(modal) = &mut self.ask_modal {
+            modal.task = Some(task);
         }
     }
 
@@ -1649,15 +1816,31 @@ impl Render for SessionView {
         // Without the plan panel the chat column would sit in a gray frame; using the
         // same paper colour everywhere makes the transition invisible.
         let plan_open = self.show_plan && !narrow;
+        let text_menu = self.text_menu.as_ref().map(|m| (m.x, m.y, m.quote.clone()));
+        let ask_modal = self.ask_modal.as_ref().map(|m| {
+            (m.quote.clone(), m.question.clone(), m.answer.clone(), m.streaming.clone(), m.busy, m.error.clone())
+        });
+        let origin_cell = self.root_origin.clone();
+        let origin_probe = gpui::canvas(
+            move |bounds, _window, _cx| origin_cell.set(bounds.origin),
+            |_bounds, _state, _window, _cx| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         div()
             .id("session-view")
             .size_full()
+            .relative()
             .bg(if plan_open { theme.paper2 } else { theme.paper })
             .text_color(theme.ink)
             .font_family(super::theme::FONT)
             .track_focus(&self.focus)
             .key_context("SessionView")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.handle_view_key(event, window, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, event: &MouseDownEvent, _, cx| this.open_text_menu(event.position, cx)))
+            .child(origin_probe)
             .flex()
             .child(
                 // The chat area is a column flex container; the chat column fills its
@@ -1749,5 +1932,187 @@ impl Render for SessionView {
                     ),
             )
             .when(self.show_plan && !narrow, |d| d.child(self.render_plan_panel(cx)))
+            .children(text_menu.as_ref().map(|_| {
+                div()
+                    .id("text-menu-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.text_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                        this.text_menu = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+            }))
+            .children(text_menu.map(|(x, y, quote)| {
+                let copy_quote = quote.clone();
+                div()
+                    .id("text-menu")
+                    .absolute()
+                    .left(x)
+                    .top(y)
+                    .w(spx(200.))
+                    .p_1()
+                    .rounded(Theme::radius_sm())
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.line2)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(spx(1.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                    .child(
+                        div()
+                            .id("text-copy")
+                            .px_3()
+                            .py_2()
+                            .rounded(spx(6.))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(tpx(13.))
+                            .text_color(theme.ink)
+                            .hover(|st| st.bg(theme.paper2))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_quote.clone()));
+                                this.text_menu = None;
+                                cx.notify();
+                            }))
+                            .child(tr("Скопировать")),
+                    )
+                    .child(
+                        div()
+                            .id("text-ask")
+                            .px_3()
+                            .py_2()
+                            .rounded(spx(6.))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(tpx(13.))
+                            .text_color(theme.ink)
+                            .hover(|st| st.bg(theme.paper2))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_ask_modal(window, cx)))
+                            .child(tr("Задать вопрос")),
+                    )
+            }))
+            .children(ask_modal.map(|(quote, question, answer, streaming, busy, error)| {
+                let answer_elements = render(&answer, &theme, &self.math, cx);
+                let streaming_elements = render(&streaming, &theme, &self.math, cx);
+                div()
+                    .id("ask-overlay")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .bg(theme.ink.opacity(0.32))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_ask_modal(cx)))
+                    .child(
+                        div()
+                            .id("ask-card")
+                            .w_full()
+                            .max_w(spx(720.))
+                            .max_h(spx(760.))
+                            .p_5()
+                            .rounded(Theme::radius())
+                            .bg(theme.paper)
+                            .border_1()
+                            .border_color(theme.line2)
+                            .shadow_xl()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().text_size(tpx(16.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme.ink).child(tr("Вопрос по фрагменту")))
+                                    .child(
+                                        div()
+                                            .id("ask-close")
+                                            .size(spx(28.))
+                                            .rounded(Theme::radius_sm())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_color(theme.ink_dim)
+                                            .hover(|st| st.bg(theme.paper2))
+                                            .on_click(cx.listener(|this, _, _, cx| this.close_ask_modal(cx)))
+                                            .child(icon(icon_x(), theme.ink_dim, spx(15.))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("ask-quote-scroll")
+                                    .w_full()
+                                    .max_h(spx(140.))
+                                    .overflow_y_scroll()
+                                    .restrict_scroll_to_axis()
+                                    .p_3()
+                                    .rounded(Theme::radius_sm())
+                                    .bg(theme.code_bg)
+                                    .border_l_2()
+                                    .border_color(theme.line2)
+                                    .text_size(tpx(13.))
+                                    .line_height(tpx(19.))
+                                    .text_color(theme.ink_dim)
+                                    .child(quote),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w(spx(120.)).child(question))
+                                    .when(!busy, |d| {
+                                        d.child(
+                                            button("ask-send", &theme, ButtonKind::Primary)
+                                                .flex_shrink_0()
+                                                .on_click(cx.listener(|this, _, _, cx| this.submit_ask(None, cx)))
+                                                .child(tr("Спросить")),
+                                        )
+                                    })
+                                    .when(busy, |d| {
+                                        d.child(div().flex_shrink_0().text_size(tpx(12.5)).text_color(theme.ink_faint).child(tr("Думаю…")))
+                                    }),
+                            )
+                            .when(error.is_some() || !answer.is_empty() || !streaming.is_empty() || busy, |d| {
+                                d.child(
+                                    div()
+                                        .id("ask-answer-scroll")
+                                        .w_full()
+                                        .max_h(spx(340.))
+                                        .overflow_y_scroll()
+                                        .restrict_scroll_to_axis()
+                                        .p_4()
+                                        .rounded(Theme::radius_sm())
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .bg(theme.card)
+                                        .flex()
+                                        .flex_col()
+                                        .when(error.is_some(), |d| {
+                                            d.child(div().text_size(tpx(13.)).text_color(theme.bad).child(error.clone().unwrap_or_default()))
+                                        })
+                                        .when(!answer.is_empty(), |d| d.children(answer_elements))
+                                        .when(!streaming.is_empty(), |d| {
+                                            d.children(streaming_elements).when(busy, |d| d.child(div().text_color(theme.ink_faint).child("▌")))
+                                        })
+                                        .when(busy && answer.is_empty() && streaming.is_empty(), |d| {
+                                            d.child(activity_status(&tr("Думаю…"), &theme))
+                                        }),
+                                )
+                            }),
+                    )
+            }))
     }
 }

@@ -109,6 +109,21 @@ impl SelectionState {
         true
     }
 
+    /// The currently selected text (if any), without touching the clipboard.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.active.borrow().clone()?;
+        let range = sel.range();
+        if range.is_empty() {
+            return None;
+        }
+        let docs = self.docs.borrow();
+        let doc = docs.get(&sel.doc_id)?;
+        let start = floor_char_boundary(doc, range.start.min(doc.len()));
+        let end = ceil_char_boundary(doc, range.end.min(doc.len())).max(start);
+        let text = doc[start..end].trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn clear(&self, cx: &mut App) {
         if self.active.borrow_mut().take().is_some() {
             cx.refresh_windows();
